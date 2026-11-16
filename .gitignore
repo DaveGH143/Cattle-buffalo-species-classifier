@@ -32,3 +32,31 @@ backend.log
 tunnel.log
 
 models/*.pth
+
+# PashuNet dataset
+Cattle_Resized/
+
+# All model weights and checkpoints
+*.pth
+*.pt
+*.ckpt
+*.onnx
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Environment variables
+.env.*
+!.env.example
+
+# Temporary files
+*.tmp
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Dataset
+Cattle_Resized/
