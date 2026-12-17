@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 import pandas as pd
 import shutil
+import mlflow
 
 from pathlib import Path
 from PIL import Image
@@ -26,7 +27,7 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 BATCH_SIZE = 16
 ADDITIONAL_EPOCHS = 15
 
-LEARNING_RATE = 0.0001
+LEARNING_RATE = 0.00005
 WEIGHT_DECAY = 0.0001
 
 PATIENCE = 5
@@ -34,6 +35,12 @@ MIN_DELTA = 0.001
 
 CHECKPOINT_PATH = SAVE_DIR / "resnet_best.pth"
 BACKUP_PATH = SAVE_DIR / "resnet_previous_best.pth"
+
+# Fixed starting checkpoint for all MLflow experiments
+BASELINE_PATH = SAVE_DIR / "resnet_mlflow_baseline.pth"
+
+# MLflow experiment
+mlflow.set_experiment("BreedSense_ResNet50")
 
 
 # ================= DATASET =================
@@ -175,20 +182,24 @@ def main():
         num_workers=0
     )
 
-    # Check existing checkpoint
+    # Check original checkpoint
     if not CHECKPOINT_PATH.exists():
         raise FileNotFoundError(
-            "Existing ResNet checkpoint not found. "
-            "Cannot resume training."
+            "Existing ResNet checkpoint not found."
         )
 
-    # Backup previous best model
-    shutil.copy2(CHECKPOINT_PATH, BACKUP_PATH)
+    # Create fixed baseline only once
+    if not BASELINE_PATH.exists():
 
-    print("\nLoading existing ResNet checkpoint...")
+        shutil.copy2(CHECKPOINT_PATH, BASELINE_PATH)
+        shutil.copy2(CHECKPOINT_PATH, BACKUP_PATH)
+
+        print("Original baseline checkpoint created!")
+
+    print("\nLoading baseline ResNet checkpoint...")
 
     checkpoint = torch.load(
-        CHECKPOINT_PATH,
+        BASELINE_PATH,
         map_location=DEVICE,
         weights_only=False
     )
@@ -198,7 +209,7 @@ def main():
             "Checkpoint classes do not match dataset classes."
         )
 
-    # Create model and load previous weights
+    # Create model
     model = CattleResNet(
         num_classes=len(class_names),
         backbone="resnet50",
@@ -208,14 +219,12 @@ def main():
 
     model.load_state_dict(checkpoint["model_state_dict"])
 
-    print("Resuming from epoch:", checkpoint["epoch"])
+    print("Starting from epoch:", checkpoint["epoch"])
 
-    # Unfreeze selected ResNet layers
     model.unfreeze_layers(["layer3", "layer4", "fc"])
 
     criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
 
-    # Lower LR for pretrained backbone, higher for classifier
     optimizer = torch.optim.AdamW([
         {
             "params": [
@@ -233,95 +242,155 @@ def main():
         }
     ], weight_decay=WEIGHT_DECAY)
 
-    # Early stopping
-    best_val_loss = float("inf")
-    best_epoch = 0
-    patience_counter = 0
+    # ================= MLFLOW RUN =================
 
-    print("\nStarting ResNet fine-tuning...")
+    run_name = "ResNet50_LR_0.00005_BS_16"
 
-    for epoch in range(ADDITIONAL_EPOCHS):
+    with mlflow.start_run(run_name=run_name) as run:
 
-        train_loss, train_acc = run_epoch(
-            model, train_loader, criterion, optimizer
+        # Log parameters
+        mlflow.log_params({
+            "model": "ResNet50",
+            "optimizer": "AdamW",
+            "learning_rate": LEARNING_RATE,
+            "batch_size": BATCH_SIZE,
+            "epochs": ADDITIONAL_EPOCHS,
+            "weight_decay": WEIGHT_DECAY,
+            "patience": PATIENCE,
+            "min_delta": MIN_DELTA,
+            "label_smoothing": 0.1,
+            "number_of_classes": len(class_names),
+            "training_images": len(train_dataset),
+            "validation_images": len(val_dataset),
+            "test_images": len(test_dataset),
+            "device": str(DEVICE)
+        })
+
+        mlflow.set_tags({
+            "project": "BreedSense",
+            "task": "Cattle and Buffalo Breed Classification",
+            "framework": "PyTorch"
+        })
+
+        # Unique checkpoint for this experiment
+        RUN_CHECKPOINT = SAVE_DIR / (
+            f"resnet_best_{run.info.run_id[:8]}.pth"
         )
 
-        val_loss, val_acc = run_epoch(
-            model, val_loader, criterion
-        )
+        # Keep baseline as fallback if no epoch improves
+        shutil.copy2(BASELINE_PATH, RUN_CHECKPOINT)
 
-        print(
-            f"\nEpoch {epoch + 1}/{ADDITIONAL_EPOCHS}"
-        )
+        best_val_loss = float("inf")
+        best_epoch = 0
+        patience_counter = 0
 
-        print(
-            f"Train Loss: {train_loss:.4f} | "
-            f"Train Acc: {train_acc:.2%}"
-        )
+        print("\nStarting ResNet fine-tuning...")
 
-        print(
-            f"Val Loss: {val_loss:.4f} | "
-            f"Val Acc: {val_acc:.2%}"
-        )
+        for epoch in range(ADDITIONAL_EPOCHS):
 
-        # Save only when validation loss improves
-        if val_loss < best_val_loss - MIN_DELTA:
-
-            best_val_loss = val_loss
-            best_epoch = epoch + 1
-            patience_counter = 0
-
-            torch.save({
-                "model_state_dict": model.state_dict(),
-                "class_names": class_names,
-                "model_name": "resnet",
-                "epoch": checkpoint["epoch"] + epoch + 1
-            }, CHECKPOINT_PATH)
-
-            print("Best checkpoint saved!")
-
-        else:
-
-            patience_counter += 1
-
-            print(
-                f"No improvement: "
-                f"{patience_counter}/{PATIENCE}"
+            train_loss, train_acc = run_epoch(
+                model, train_loader, criterion, optimizer
             )
 
-        # Early stopping
-        if patience_counter >= PATIENCE:
+            val_loss, val_acc = run_epoch(
+                model, val_loader, criterion
+            )
 
-            print("\nEarly stopping triggered!")
-            break
+            print(f"\nEpoch {epoch + 1}/{ADDITIONAL_EPOCHS}")
 
-    # ================= FINAL TEST =================
+            print(
+                f"Train Loss: {train_loss:.4f} | "
+                f"Train Acc: {train_acc:.2%}"
+            )
 
-    print("\nLoading best checkpoint...")
+            print(
+                f"Val Loss: {val_loss:.4f} | "
+                f"Val Acc: {val_acc:.2%}"
+            )
 
-    best_checkpoint = torch.load(
-        CHECKPOINT_PATH,
-        map_location=DEVICE,
-        weights_only=False
-    )
+            # Log epoch metrics to MLflow
+            mlflow.log_metrics({
+                "train_loss": train_loss,
+                "train_accuracy": train_acc,
+                "val_loss": val_loss,
+                "val_accuracy": val_acc
+            }, step=epoch + 1)
 
-    model.load_state_dict(
-        best_checkpoint["model_state_dict"]
-    )
+            # Save best checkpoint
+            if val_loss < best_val_loss - MIN_DELTA:
 
-    test_loss, test_acc = run_epoch(
-        model, test_loader, criterion
-    )
+                best_val_loss = val_loss
+                best_epoch = epoch + 1
+                patience_counter = 0
 
-    print("\n========== FINAL RESULTS ==========")
+                torch.save({
+                    "model_state_dict": model.state_dict(),
+                    "class_names": class_names,
+                    "model_name": "resnet",
+                    "epoch": checkpoint["epoch"] + epoch + 1
+                }, RUN_CHECKPOINT)
 
-    print("Best fine-tuning epoch:", best_epoch)
-    print("Test Loss:", round(test_loss, 4))
-    print("Test Accuracy:", f"{test_acc:.2%}")
+                print("Best checkpoint saved!")
 
-    print("Checkpoint:", CHECKPOINT_PATH)
+            else:
 
-    print("===================================")
+                patience_counter += 1
+
+                print(
+                    f"No improvement: "
+                    f"{patience_counter}/{PATIENCE}"
+                )
+
+            if patience_counter >= PATIENCE:
+
+                print("\nEarly stopping triggered!")
+                break
+
+        # ================= FINAL TEST =================
+
+        print("\nLoading best checkpoint...")
+
+        best_checkpoint = torch.load(
+            RUN_CHECKPOINT,
+            map_location=DEVICE,
+            weights_only=False
+        )
+
+        model.load_state_dict(
+            best_checkpoint["model_state_dict"]
+        )
+
+        test_loss, test_acc = run_epoch(
+            model, test_loader, criterion
+        )
+
+        # Log final metrics
+        mlflow.log_metrics({
+            "test_loss": test_loss,
+            "test_accuracy": test_acc,
+            "best_epoch": best_epoch,
+            "best_val_loss": best_val_loss
+        })
+
+        # Log checkpoint artifact
+        mlflow.log_artifact(
+            str(RUN_CHECKPOINT),
+            artifact_path="checkpoints"
+        )
+
+        # Preserve the standard checkpoint for inference
+        shutil.copy2(RUN_CHECKPOINT, CHECKPOINT_PATH)
+
+        print("\n========== FINAL RESULTS ==========")
+
+        print("Best fine-tuning epoch:", best_epoch)
+        print("Test Loss:", round(test_loss, 4))
+        print("Test Accuracy:", f"{test_acc:.2%}")
+
+        print("Checkpoint:", CHECKPOINT_PATH)
+        print("MLflow Run ID:", run.info.run_id)
+
+        print("===================================")
 
 
 if __name__ == "__main__":

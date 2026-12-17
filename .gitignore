@@ -60,3 +60,9 @@ env/
 
 # Dataset
 Cattle_Resized/
+# MLflow local tracking data
+mlflow.db
+mlflow.db-shm
+mlflow.db-wal
+mlruns/
+
